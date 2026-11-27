@@ -289,6 +289,8 @@ PLANTILLA_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITULO__</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <style>
   :root{
     --azul:#257de0; --azul-osc:#0f1b4d; --nar:#f47230; --ama:#f2a600;
@@ -641,44 +643,89 @@ function barH(sel, rows, o) {
   $('#g-heat').innerHTML = s + '</svg>';
 })();
 
-/* ---------- mapa de avistamientos ---------- */
+/* ---------- mapa de avistamientos (Leaflet monocromático) ---------- */
 (function () {
   const M = D.mapa;
   if (!M.disponible) {
     $('#mapa-sub').textContent = '';
-    $('#mapa').innerHTML = '<div class="vacio">No hay coordenadas disponibles. Usa la versión más reciente de avistamientos_fauna_panama.py y vuelve a descargar los datos.</div>';
+    $('#mapa').innerHTML = '<div class="vacio">No hay coordenadas disponibles.</div>';
     return;
   }
-  $('#mapa-sub').textContent = `Cada punto es un avistamiento real (muestra de ${fmt(M.muestra)} de ${fmt(M.total)} con coordenadas). ` +
-    'Pasa el cursor sobre un punto y usa los botones para filtrar por especie.';
-  const B = M.bbox, k = Math.cos(((B[2] + B[3]) / 2) * Math.PI / 180);
-  const W = 1000, ml = 40, mt = 10, iw = W - ml - 14, ih = iw * (B[3] - B[2]) / ((B[1] - B[0]) * k), H = ih + mt + 28;
-  const x = lon => ml + iw * (lon - B[0]) / (B[1] - B[0]), y = lat => mt + ih * (1 - (lat - B[2]) / (B[3] - B[2]));
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Mapa de avistamientos" style="background:#f3f7fc;border-radius:12px">`;
-  for (let lo = Math.ceil(B[0]); lo <= B[1]; lo++) s += `<line x1="${x(lo)}" x2="${x(lo)}" y1="${mt}" y2="${mt + ih}" stroke="#dde5f0"/>` +
-    `<text x="${x(lo)}" y="${H - 8}" text-anchor="middle" class="ax">${Math.abs(lo)}°O</text>`;
-  for (let la = Math.ceil(B[2]); la <= B[3]; la++) s += `<line x1="${ml}" x2="${W - 14}" y1="${y(la)}" y2="${y(la)}" stroke="#dde5f0"/>` +
-    `<text x="${ml - 6}" y="${y(la) + 4}" text-anchor="end" class="ax">${la}°N</text>`;
-  const nombres = [];
-  D.especies.forEach(e => { nombres[e.i] = e.n; });
-  M.pts.forEach(p => s += `<circle cx="${x(p[1]).toFixed(1)}" cy="${y(p[0]).toFixed(1)}" r="2.8" fill="${ESP_COL[p[2] % 8]}" ` +
-    `fill-opacity=".62" data-s="${p[2]}" data-tip="${esc(nombres[p[2]])}|${p[3]} · ${esc(p[4])}"/>`);
-  M.etq.forEach(e => s += `<text x="${x(e.lon)}" y="${y(e.lat)}" text-anchor="middle" class="lab halo" ` +
-    `style="font-weight:700;fill:#1b2a5e;pointer-events:none">${esc(e.n)}</text>`);
-  $('#mapa').innerHTML = s + '</svg>';
 
+  $('#mapa-sub').textContent =
+    `Cada punto es un avistamiento real (muestra de ${fmt(M.muestra)} de ${fmt(M.total)} con coordenadas). ` +
+    'Haz zoom, pasa el cursor sobre un punto o usa los botones para filtrar por especie.';
+
+  // Estilo monocromático para el fondo cartográfico
+  const stMap = document.createElement('style');
+  stMap.textContent = '#mapa .leaflet-tile-pane { filter: grayscale(100%) contrast(95%) opacity(0.55); }';
+  document.head.appendChild(stMap);
+
+  const contenedor = $('#mapa');
+  contenedor.style.height = '460px';
+  contenedor.style.borderRadius = '12px';
+  contenedor.style.background = '#f4f6fb';
+  contenedor.style.zIndex = '1';
+
+  // preferCanvas: true dibuja los 5,700+ puntos al instante y sin fallos
+  const map = L.map('mapa', { preferCanvas: true }).setView([8.538, -80.1], 7);
+
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap',
+    maxZoom: 18
+  }).addTo(map);
+
+  // Mapear índice global -> nombre de especie
+  const nombres = {};
+  D.especies.forEach(e => { nombres[e.i] = e.n; });
+
+  const capasPorEspecie = {};
+  Object.keys(nombres).forEach(idx => {
+    capasPorEspecie[idx] = L.layerGroup().addTo(map);
+  });
+
+  // Dibujar puntos [lat, lon, indice_especie, anio, provincia]
+  M.pts.forEach(p => {
+    const lat = Number(p[0]);
+    const lon = Number(p[1]);
+    const idxEsp = String(p[2]);
+    const anio = p[3];
+    const prov = p[4];
+
+    if (!capasPorEspecie[idxEsp]) return;
+
+    L.circleMarker([lat, lon], {
+      radius: 4,
+      fillColor: ESP_COL[Number(idxEsp) % 8],
+      color: '#191919',
+      weight: 0.4,
+      fillOpacity: 0.85
+    })
+    .bindTooltip(`<b>${esc(nombres[idxEsp])}</b><br>${anio} · ${esc(prov)}`, { direction: 'top' })
+    .addTo(capasPorEspecie[idxEsp]);
+  });
+
+  // Botones de leyenda ordenados según D.especies
   const leg = $('#mapa-leg'), off = new Set();
-  nombres.forEach((n, i) => {
+  D.especies.forEach(e => {
+    const idx = String(e.i);
     const b = document.createElement('button');
     b.className = 'leg-btn';
-    b.innerHTML = `<i style="background:${ESP_COL[i % 8]};display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px"></i>${esc(n)}`;
+    b.innerHTML = `<i style="background:${ESP_COL[e.i % 8]};display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px"></i>${esc(e.n)}`;
     b.onclick = () => {
-      off.has(i) ? off.delete(i) : off.add(i);
-      b.classList.toggle('off', off.has(i));
-      document.querySelectorAll(`#mapa circle[data-s="${i}"]`).forEach(c => c.style.display = off.has(i) ? 'none' : '');
+      if (off.has(idx)) {
+        off.delete(idx);
+        map.addLayer(capasPorEspecie[idx]);
+      } else {
+        off.add(idx);
+        map.removeLayer(capasPorEspecie[idx]);
+      }
+      b.classList.toggle('off', off.has(idx));
     };
     leg.appendChild(b);
   });
+
+  setTimeout(() => map.invalidateSize(), 250);
 })();
 </script>
 </body>
