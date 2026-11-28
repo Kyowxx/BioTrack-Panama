@@ -218,7 +218,7 @@ with pestana_2:
     fila = tabla[tabla["Provincia / comarca"] == provincia].iloc[0]
     st.markdown(
         f'<div class="tarjeta accion"><h4>{html.escape(str(provincia))} · '
-        f'{html.escape(str(fila["Estado de vigilancia"]))}</h4>'
+        f'{html.escape(str(fila["Cobertura"]))}</h4>'
         f'{html.escape(str(fila["Acción recomendada"]))}</div>',
         unsafe_allow_html=True)
 

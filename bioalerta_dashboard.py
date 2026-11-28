@@ -32,9 +32,6 @@ SLOGAN = "Panel de alerta temprana para el monitoreo de fauna amenazada"
 EQUIPO = "Proyecto estudiantil · Samsung Innovation Campus 2026"
 MAX_PUNTOS_MAPA = 6000
 
-# Rango aproximado de Panama: descarta coordenadas erroneas
-LON_MIN, LON_MAX, LAT_MIN, LAT_MAX = -83.5, -77.0, 7.0, 9.9
-
 AZUL_OSCURO = "#0f1b4d"
 AZUL = "#257de0"
 
@@ -65,6 +62,10 @@ def cargar_nucleo():
 
 
 nucleo = cargar_nucleo()
+
+# Rango aproximado de Panama: descarta coordenadas erroneas en el mapa
+LON_MIN, LON_MAX = nucleo.LON_MIN, nucleo.LON_MAX
+LAT_MIN, LAT_MAX = nucleo.LAT_MIN, nucleo.LAT_MAX
 
 COLUMNAS_GUARDADAS = [
     "gbifID", "nombre_comun", "nombre_cientifico_consultado", "scientificName",
@@ -150,6 +151,7 @@ def _limpio(valor):
 def _datos_del_dashboard(df, analisis, tabla_ia, anual, conclusion):
     especies = analisis["por_especie"]
     orden_global = list(nucleo.ESPECIES)  # color fijo por especie
+    mitad = (nucleo.ANIO_INICIAL + nucleo.ANIO_FINAL) // 2
 
     # ----- tabla de prioridad
     filas = []
@@ -163,7 +165,7 @@ def _datos_del_dashboard(df, analisis, tabla_ia, anual, conclusion):
             "recientes": _limpio(f["registros_recientes"]),
             "puntaje": _limpio(f.get("puntaje")),
             "prioridad": f["prioridad"],
-            "estado": f["estado_vigilancia"],
+            "estado": f["cobertura"],
             "accion": f["accion_recomendada"],
         })
 
@@ -242,6 +244,8 @@ def _datos_del_dashboard(df, analisis, tabla_ia, anual, conclusion):
         "fecha": date.today().strftime("%d/%m/%Y"),
         "anio_ini": nucleo.ANIO_INICIAL,
         "anio_fin": nucleo.ANIO_FINAL,
+        "periodo_a": f"{nucleo.ANIO_INICIAL}–{mitad}",
+        "periodo_b": f"{mitad + 1}–{nucleo.ANIO_FINAL}",
         "kpis": kpis,
         "conclusion": vinetas,
         "nota": " ".join(nota),
@@ -249,6 +253,7 @@ def _datos_del_dashboard(df, analisis, tabla_ia, anual, conclusion):
             "years": [int(v) for v in anual["year"]],
             "counts": [int(v) for v in anual["cantidad_registros"]],
             "atipico": [bool(v) for v in anual["atipico"]],
+            "cambio": [_limpio(v) for v in anual["cambio_pct"]],
         },
         "especies": [
             {"n": r.nombre_comun, "v": int(r.cantidad_registros),
@@ -333,7 +338,7 @@ PLANTILLA_HTML = r"""<!DOCTYPE html>
   .badge{display:inline-block;min-width:78px;padding:3px 10px;border-radius:999px;
          font-weight:700;font-size:12.5px}
   .b-ALTA{background:#fde3d6;color:#9a3412}.b-MEDIA{background:#fdf0cc;color:#7a5200}
-  .b-BAJA{background:#dcebfb;color:#1e4a8a}.b-SIN{background:#eee;color:#555}
+  .b-BAJA{background:#dcebfb;color:#1e4a8a}.b-INSUF{background:#eee;color:#555}
   .b-ZONA{background:#f6c9c9;color:#8a1c1c}
   .neg{color:#c2410c;font-weight:600}.pos{color:#1e4a8a;font-weight:600}
   .legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin:0 0 10px;font-size:13px;color:#333}
@@ -384,9 +389,10 @@ PLANTILLA_HTML = r"""<!DOCTYPE html>
 
   <section class="card">
     <h2>Prioridad de monitoreo por provincia o comarca</h2>
-    <p class="sub">Calculada con inteligencia artificial (regresión lineal y K-Means) y reglas de cobertura.
-       <b>Cuota</b> = porcentaje de los registros del país que le corresponden a la provincia.
-       <b>Zona ciega</b> = provincia sin ningún registro.</p>
+    <p class="sub">La <b>prioridad</b> es una señal relativa calculada con regresión lineal y K-Means:
+       no es un estado de conservación. La <b>cobertura</b> indica si hay datos suficientes y recientes.
+       <b>Cuota</b> = porcentaje de los registros del país en cada mitad del período.
+       <b>Cambio relativo</b> = variación porcentual de esa cuota.</p>
     <div style="overflow:auto"><table id="tabla"></table></div>
   </section>
 
@@ -400,14 +406,15 @@ PLANTILLA_HTML = r"""<!DOCTYPE html>
   <div class="grid2">
     <section class="card">
       <h2>Registros por año</h2>
-      <p class="sub">Pasa el cursor sobre la línea. Los puntos naranja son años atípicos detectados por la IA.</p>
+      <p class="sub">Los puntos naranja son años atípicos para la IA: su <b>cambio porcentual</b>
+        respecto al año anterior es inusual, aunque no sea el pico más alto. Pasa el cursor para ver el dato.</p>
       <div class="legend"><span><i style="background:#257de0"></i>Registros por año</span>
         <span><i style="background:#f47230"></i>Año atípico (IA)</span></div>
       <div id="g-anual"></div>
     </section>
     <section class="card">
-      <h2>Cambio en la cuota de registros</h2>
-      <p class="sub">Compara la 1.ª y la 2.ª mitad del período. Naranja: la provincia pierde peso en los registros.</p>
+      <h2>Cambio relativo de la cuota</h2>
+      <p class="sub">Compara la cuota de la primera y la segunda mitad del período. Naranja: la provincia pierde peso relativo en los registros.</p>
       <div id="g-cambio"></div>
     </section>
     <section class="card">
@@ -459,7 +466,7 @@ PLANTILLA_HTML = r"""<!DOCTYPE html>
         <span class="tag">scikit-learn</span><span class="tag">K-Means</span><span class="tag">Isolation Forest</span></div>
       <div class="step"><div class="n">4</div><h3>Decisión</h3>
         <p>Un panel claro para que ONG y autoridades ambientales sepan dónde reforzar la conservación.</p>
-        <span class="tag">Dashboard</span><span class="tag">Tkinter</span></div>
+        <span class="tag">Dashboard</span><span class="tag">Streamlit</span></div>
     </div>
   </section>
 </div></main>
@@ -472,7 +479,7 @@ PLANTILLA_HTML = r"""<!DOCTYPE html>
 const D = JSON.parse(document.getElementById('datos').textContent);
 const C = {azul:'#257de0', nar:'#f47230', ama:'#f2a600', grid:'#e6e8ee'};
 const ESP_COL = ['#257de0','#f47230','#00b894','#f2a600','#ee7fac','#008a17','#6a4ce2','#ec4647'];
-const NIV_COL = {ALTA:C.nar, MEDIA:C.ama, BAJA:C.azul, 'SIN DATOS':'#999', 'ZONA CIEGA':'#ec4647'};
+const NIV_COL = {ALTA:C.nar, MEDIA:C.ama, BAJA:C.azul, 'DATOS INSUFICIENTES':'#999', 'ZONA CIEGA':'#ec4647'};
 const fmt = n => Number(n).toLocaleString('es-PA');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const $ = s => document.querySelector(s);
@@ -522,10 +529,12 @@ $('#pie').textContent = D.nombre + ' · ' + D.equipo + ' · Datos: GBIF.org (acc
 (function () {
   const pct = v => v === null ? '-' : v.toFixed(1) + '%';
   const cam = v => v === null ? '-' : `<span class="${v < 0 ? 'neg' : 'pos'}">${(v > 0 ? '+' : '') + Math.round(v)}%</span>`;
-  let h = '<tr><th>Provincia / comarca</th><th>Registros</th><th>Cuota 1.ª mitad</th><th>Cuota 2.ª mitad</th>' +
-          '<th>Cambio</th><th>Últimos 5 años</th><th>Puntaje</th><th>Prioridad</th><th>Estado</th><th>Acción recomendada</th></tr>';
+  let h = '<tr><th>Provincia / comarca</th><th>Registros</th>' +
+          `<th>Cuota ${D.periodo_a}</th><th>Cuota ${D.periodo_b}</th>` +
+          '<th>Cambio relativo</th><th>Últimos 5 años</th><th>Puntaje</th>' +
+          '<th>Prioridad</th><th>Cobertura</th><th>Acción recomendada</th></tr>';
   D.tabla.forEach(r => {
-    const cls = r.prioridad === 'SIN DATOS' ? 'SIN' : (r.prioridad === 'ZONA CIEGA' ? 'ZONA' : r.prioridad);
+    const cls = r.prioridad === 'DATOS INSUFICIENTES' ? 'INSUF' : (r.prioridad === 'ZONA CIEGA' ? 'ZONA' : r.prioridad);
     h += `<tr><td>${esc(r.provincia)}</td><td>${fmt(r.registros)}</td><td>${pct(r.cuota_ini)}</td><td>${pct(r.cuota_rec)}</td>` +
          `<td>${cam(r.cambio)}</td><td>${fmt(r.recientes)}</td><td>${r.puntaje === null ? '-' : Math.round(r.puntaje)}</td>` +
          `<td><span class="badge b-${cls}">${esc(r.prioridad)}</span></td><td><b>${esc(r.estado)}</b></td><td style="min-width:260px;font-size:13px;color:#444">${esc(r.accion)}</td></tr>`;
@@ -536,6 +545,7 @@ $('#pie').textContent = D.nombre + ' · ' + D.equipo + ' · Datos: GBIF.org (acc
 /* ---------- grafico de linea ---------- */
 (function () {
   const yrs = D.anual.years, v = D.anual.counts, at = D.anual.atipico;
+  const cambios = D.anual.cambio || [];
   const W = 600, H = 310, m = {l: 56, r: 14, t: 14, b: 32}, iw = W - m.l - m.r, ih = H - m.t - m.b;
   const ticks = niceTicks(Math.max(...v), 5), top = ticks[ticks.length - 1];
   const x = i => m.l + iw * i / (yrs.length - 1), y = val => m.t + ih * (1 - val / top);
@@ -551,8 +561,13 @@ $('#pie').textContent = D.nombre + ' · ' + D.equipo + ' · Datos: GBIF.org (acc
     ? `<circle cx="${x(i)}" cy="${y(val)}" r="7" fill="${C.nar}" stroke="#fff" stroke-width="2"/>`
     : `<circle cx="${x(i)}" cy="${y(val)}" r="3.2" fill="${C.azul}" stroke="#fff" stroke-width="1.5"/>`);
   const bw = iw / (yrs.length - 1);
-  yrs.forEach((yr, i) => s += `<rect x="${x(i) - bw / 2}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent" ` +
-    `data-tip="${yr}|${fmt(v[i])} registros${at[i] ? '|Año atípico (IA)' : ''}"/>`);
+  yrs.forEach((yr, i) => {
+    const c = cambios[i];
+    const textoCambio = (c === null || c === undefined) ? '' :
+      `|Cambio vs año anterior: ${c > 0 ? '+' : ''}${(c * 100).toFixed(1)}%`;
+    s += `<rect x="${x(i) - bw / 2}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent" ` +
+      `data-tip="${yr}|${fmt(v[i])} registros${textoCambio}${at[i] ? '|Año atípico (IA)' : ''}"/>`;
+  });
   $('#g-anual').innerHTML = s + '</svg>';
 })();
 
@@ -600,7 +615,7 @@ function barH(sel, rows, o) {
 
 /* ---------- dispersion de grupos ---------- */
 (function () {
-  const pts = D.tabla.filter(r => r.prioridad !== 'SIN DATOS' && r.cambio !== null);
+  const pts = D.tabla.filter(r => r.prioridad !== 'DATOS INSUFICIENTES' && r.cambio !== null);
   if (!pts.length) return;
   const W = 620, H = 400, m = {l: 62, r: 24, t: 14, b: 46}, iw = W - m.l - m.r, ih = H - m.t - m.b;
   const xs = pts.map(p => p.cambio), xlo = Math.min(0, ...xs) - 14, xhi = Math.max(0, ...xs) + 30;
@@ -612,7 +627,7 @@ function barH(sel, rows, o) {
     `<text x="${m.l - 8}" y="${y(k) + 4}" text-anchor="end" class="ax">${fmt(Math.pow(10, k))}</text>`;
   for (let v = Math.ceil(xlo / 20) * 20; v <= xhi; v += 20) s += `<text x="${x(v)}" y="${H - 24}" text-anchor="middle" class="ax">${v > 0 ? '+' : ''}${v}%</text>`;
   s += `<line x1="${x(0)}" x2="${x(0)}" y1="${m.t}" y2="${H - m.b}" stroke="#999" stroke-dasharray="4 4"/>`;
-  s += `<text x="${m.l + iw / 2}" y="${H - 4}" text-anchor="middle" class="axt">Cambio de la cuota de registros</text>`;
+  s += `<text x="${m.l + iw / 2}" y="${H - 4}" text-anchor="middle" class="axt">Cambio relativo de la cuota (%)</text>`;
   s += `<text transform="translate(14 ${m.t + ih / 2}) rotate(-90)" text-anchor="middle" class="axt">Registros últimos 5 años (escala log)</text>`;
   pts.forEach(p => {
     const cx = x(p.cambio), cy = y(Math.log10(p.recientes + 1));

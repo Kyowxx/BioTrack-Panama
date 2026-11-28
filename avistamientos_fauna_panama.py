@@ -2,6 +2,7 @@
 TENDENCIA DE AVISTAMIENTOS DE FAUNA AMENAZADA EN PANAMA
 """
 
+import json
 import re
 import time
 import unicodedata
@@ -34,6 +35,10 @@ ESPECIES = {
 }
 
 URL_GBIF = "https://api.gbif.org/v1/occurrence/search"
+# Rango aproximado de Panama: sirve para validar coordenadas y ubicar
+# registros que no traen provincia en GBIF.
+LON_MIN, LON_MAX = -83.5, -77.0
+LAT_MIN, LAT_MAX = 7.0, 9.9
 ANIO_INICIAL = 2000
 # Se usa el ultimo anio COMPLETO: un anio en curso tiene pocos registros y
 # haria parecer que hay una "caida" que en realidad no existe.
@@ -53,7 +58,6 @@ PROVINCIAS_PANAMA = [
     "Los Santos", "Panamá", "Panamá Oeste", "Veraguas",
     "Emberá-Wounaan", "Guna Yala", "Ngäbe-Buglé",
 ]
-UMBRAL_SILENCIO = 20           # menos de esto y sin registros recientes
 UMBRAL_SUBREPORTADO = 50       # menos de esto = pocos datos
 
 # Tipo de registro de GBIF -> nombre entendible
@@ -66,6 +70,9 @@ TIPOS_REGISTRO = {
 }
 
 CARPETA_RESULTADOS = Path(__file__).resolve().parent / "resultados_gbif"
+# Limites administrativos de Panamá (nivel 1) para deducir la provincia
+# cuando GBIF no la trae. Fuente: geoBoundaries (ver README).
+GEOJSON_PROVINCIAS = Path(__file__).resolve().parent / "panama_provincias.geojson"
 
 # Colores (paleta sobria, un tono principal y uno de alerta)
 AZUL = "#257de0"
@@ -78,7 +85,7 @@ FONDO_NIVEL = {
     "ALTA": "#fde3d6",
     "MEDIA": "#fdf0cc",
     "BAJA": "#dcebfb",
-    "SIN DATOS": "#eeeeee",
+    "DATOS INSUFICIENTES": "#eeeeee",
 }
 
 
@@ -189,9 +196,83 @@ def normalizar_provincia(valor):
     if pd.isna(valor) or not str(valor).strip():
         return "Sin provincia"
     texto = _sin_tildes(str(valor)).lower().strip()
-    texto = re.sub(r"\b(province|provincia|prov\.?|comarca)\b", "", texto)
+    texto = re.sub(r"\b(province|provincia|prov\.?|comarca)\b", " ", texto)
+    texto = re.sub(r"^\s*de\s+", "", texto)   # "provincia de Darién" -> "darien"
     texto = re.sub(r"\s+", " ", texto).strip(" ,.-")
     return PROVINCIAS_OFICIALES.get(texto, str(valor).strip().title())
+
+
+# ------------------------------------------------------------------
+# Asignacion de provincia por coordenadas (solo si GBIF no la trae)
+# ------------------------------------------------------------------
+
+_GEO_PROVINCIAS = None
+
+
+def _poligonos_de(geometria):
+    """Devuelve una lista de poligonos (cada uno es una lista de anillos)."""
+    tipo = geometria.get("type")
+    coordenadas = geometria.get("coordinates") or []
+    if tipo == "Polygon":
+        return [coordenadas]
+    if tipo == "MultiPolygon":
+        return coordenadas
+    return []
+
+
+def _cargar_provincias_geo():
+    """Carga una sola vez los limites provinciales del GeoJSON local."""
+    global _GEO_PROVINCIAS
+    if _GEO_PROVINCIAS is not None:
+        return _GEO_PROVINCIAS
+
+    regiones = []
+    if GEOJSON_PROVINCIAS.exists():
+        with open(GEOJSON_PROVINCIAS, encoding="utf-8") as archivo:
+            datos = json.load(archivo)
+        for rasgo in datos.get("features", []):
+            nombre = normalizar_provincia(
+                rasgo.get("properties", {}).get("shapeName")
+            )
+            poligonos = _poligonos_de(rasgo.get("geometry") or {})
+            if poligonos:
+                regiones.append((nombre, poligonos))
+    _GEO_PROVINCIAS = regiones
+    return regiones
+
+
+def _punto_en_anel(longitud, latitud, anillo):
+    """Prueba de punto en poligono (ray casting) para un anillo."""
+    dentro = False
+    j = len(anillo) - 1
+    for i in range(len(anillo)):
+        xi, yi = anillo[i][0], anillo[i][1]
+        xj, yj = anillo[j][0], anillo[j][1]
+        if (yi > latitud) != (yj > latitud) and \
+                longitud < (xj - xi) * (latitud - yi) / (yj - yi) + xi:
+            dentro = not dentro
+        j = i
+    return dentro
+
+
+def provincia_desde_coordenadas(latitud, longitud):
+    """Devuelve la provincia/comarca que contiene el punto, o None."""
+    try:
+        lat = float(latitud)
+        lon = float(longitud)
+    except (TypeError, ValueError):
+        return None
+    if not (LAT_MIN <= lat <= LAT_MAX and LON_MIN <= lon <= LON_MAX):
+        return None
+
+    for provincia, poligonos in _cargar_provincias_geo():
+        for poligono in poligonos:
+            if not poligono or not _punto_en_anel(lon, lat, poligono[0]):
+                continue
+            # Los anillos siguientes son huecos del poligono.
+            if not any(_punto_en_anel(lon, lat, hueco) for hueco in poligono[1:]):
+                return provincia
+    return None
 
 
 def limpiar_datos(df):
@@ -223,6 +304,22 @@ def limpiar_datos(df):
     df_limpio["provincia_limpia"] = df_limpio["stateProvince"].apply(
         normalizar_provincia
     )
+
+    # Si GBIF no trae provincia, se deduce con las coordenadas.
+    tiene_coords = {"decimalLatitude", "decimalLongitude"} <= set(df_limpio.columns)
+    sin_provincia = df_limpio["provincia_limpia"] == "Sin provincia"
+    if tiene_coords and sin_provincia.any():
+        inferidas = [
+            provincia_desde_coordenadas(lat, lon)
+            for lat, lon in zip(
+                df_limpio.loc[sin_provincia, "decimalLatitude"],
+                df_limpio.loc[sin_provincia, "decimalLongitude"],
+            )
+        ]
+        df_limpio.loc[sin_provincia, "provincia_limpia"] = [
+            provincia if provincia else "Sin provincia" for provincia in inferidas
+        ]
+
     df_limpio["basisOfRecord"] = (
         df_limpio["basisOfRecord"].fillna("NO_ESPECIFICADO").astype(str).str.strip()
     )
@@ -303,14 +400,6 @@ def analizar_datos(df):
 # 4. INTELIGENCIA ARTIFICIAL 
 # ============================================================
 
-def _normalizar_0_1(serie):
-    """Escala una serie al rango 0-1 (0 = minimo, 1 = maximo)."""
-    rango = serie.max() - serie.min()
-    if rango == 0:
-        return serie * 0.0
-    return (serie - serie.min()) / rango
-
-
 def detectar_anios_atipicos(por_anio):
     """Isolation Forest sobre el cambio porcentual anual de registros."""
     datos = por_anio.copy()
@@ -327,7 +416,11 @@ def detectar_anios_atipicos(por_anio):
 
 
 def diagnosticar_provincia(fila):
-    """Estado de vigilancia y accion recomendada (reglas + resultado de la IA)."""
+    """Cobertura de datos y accion recomendada (reglas + resultado de la IA).
+
+    La cobertura responde "¿hay datos suficientes y recientes?"; la prioridad
+    (calculada aparte) responde "¿la cuota relativa se está cayendo?".
+    """
     total = fila["registros"]
     recientes = fila["registros_recientes"]
     nivel = fila["prioridad"]
@@ -335,27 +428,28 @@ def diagnosticar_provincia(fila):
         return ("ZONA CIEGA CRÍTICA",
                 "Sin ningún registro en GBIF. Digitalizar inventarios locales y "
                 "organizar brigadas de muestreo.")
-    if total < UMBRAL_SILENCIO and recientes == 0:
-        return ("ALERTA DE SILENCIO",
-                "Hubo registros pasados pero ninguno reciente. Verificar pérdida "
-                "de hábitat o abandono del monitoreo.")
+    if recientes == 0:
+        return ("SIN REGISTROS RECIENTES",
+                "Hubo registros pasados pero ninguno en los últimos "
+                f"{ANIOS_RECIENTES} años. Verificar pérdida de hábitat o "
+                "abandono del monitoreo.")
     if total < UMBRAL_SUBREPORTADO:
         return ("SUB-REPORTADA",
                 "Pocos datos para su extensión. Instalar cámaras trampa y "
                 "capacitar a guardaparques.")
     if nivel == "ALTA":
-        return ("PÉRDIDA DE REGISTROS",
+        return ("CON DATOS SUFICIENTES",
                 "Su peso en los registros del país cae con los años. Reforzar "
                 "patrullajes y la recolección de reportes locales.")
     if nivel == "MEDIA":
-        return ("VIGILAR",
+        return ("CON DATOS SUFICIENTES",
                 "Señales moderadas. Dar seguimiento cada año y comparar con "
                 "las provincias vecinas.")
     if nivel == "BAJA":
-        return ("MONITOREO ACTIVO",
+        return ("CON DATOS SUFICIENTES",
                 "Buena cobertura. Formalizar un muestreo científico para no "
                 "depender solo de observadores ocasionales.")
-    return ("DATOS INSUFICIENTES",
+    return ("CON DATOS SUFICIENTES",
             "Pocos registros para evaluar la tendencia. Aumentar el monitoreo.")
 
 
@@ -420,13 +514,21 @@ def modelo_prioridad_provincias(provincia_anio):
     modelables = tabla[tabla["modelado"]].copy()
 
     if not modelables.empty:
-        # Tres componentes entre 0 y 1 (1 = mas preocupante)
-        modelables["c_caida"] = _normalizar_0_1(-modelables["cambio_relativo_pct"])
-        modelables["c_recientes"] = 1 - _normalizar_0_1(
-            np.log1p(modelables["registros_recientes"])
+        # Tres componentes entre 0 y 1 (1 = mas preocupante), con escalas
+        # fijas para que el puntaje sea comparable entre ejecuciones:
+        #   - caida: 0% de cambio = 0 y -100% = 1 (crecer no penaliza).
+        #   - recientes: menos de 50 registros recientes empieza a penalizar.
+        #   - irregular: proporcion de anos del periodo con algun registro.
+        modelables["c_caida"] = (
+            (-modelables["cambio_relativo_pct"]).clip(lower=0, upper=100) / 100
         )
-        modelables["c_irregular"] = 1 - _normalizar_0_1(
-            modelables["anios_con_registros"]
+        modelables["c_recientes"] = 1 - np.minimum(
+            np.log1p(modelables["registros_recientes"])
+            / np.log1p(UMBRAL_SUBREPORTADO),
+            1,
+        )
+        modelables["c_irregular"] = 1 - (
+            modelables["anios_con_registros"] / len(anios)
         )
         w = PESOS_PRIORIDAD
         modelables["puntaje"] = 100 * (
@@ -476,17 +578,18 @@ def modelo_prioridad_provincias(provincia_anio):
                 "cambio_relativo_pct"):
         if col not in tabla.columns:
             tabla[col] = np.nan
-    tabla["prioridad"] = tabla["prioridad"].fillna("SIN DATOS")
+    tabla["prioridad"] = tabla["prioridad"].fillna("DATOS INSUFICIENTES")
     tabla["motivo"] = tabla["motivo"].fillna("Menos de "
                                              f"{MIN_REGISTROS_PROVINCIA} registros")
     ciegas = tabla["registros"] == 0
     tabla.loc[ciegas, "prioridad"] = "ZONA CIEGA"
     tabla.loc[ciegas, "motivo"] = "Sin ningún registro en GBIF"
     diagnostico = tabla.apply(diagnosticar_provincia, axis=1)
-    tabla["estado_vigilancia"] = [d[0] for d in diagnostico]
+    tabla["cobertura"] = [d[0] for d in diagnostico]
     tabla["accion_recomendada"] = [d[1] for d in diagnostico]
     tabla["_orden"] = tabla["prioridad"].map(
-        {"ZONA CIEGA": 0, "ALTA": 1, "MEDIA": 2, "BAJA": 3, "SIN DATOS": 4}
+        {"ZONA CIEGA": 0, "ALTA": 1, "MEDIA": 2, "BAJA": 3,
+         "DATOS INSUFICIENTES": 4}
     )
     tabla = tabla.sort_values(
         ["_orden", "puntaje"], ascending=[True, False]
@@ -497,19 +600,20 @@ def modelo_prioridad_provincias(provincia_anio):
 def tabla_presentable(tabla, con_accion=False):
     """Version limpia y legible de la tabla de prioridad."""
     t = tabla.copy()
+    mitad = (ANIO_INICIAL + ANIO_FINAL) // 2
     fmt = pd.DataFrame({
         "Provincia / comarca": t["provincia"],
         "Registros": t["registros"].map("{:,}".format),
-        "Cuota 1.ª mitad": t["cuota_inicial"].map(
+        f"Cuota {ANIO_INICIAL}–{mitad}": t["cuota_inicial"].map(
             lambda v: "-" if pd.isna(v) else f"{v:.1f}%"),
-        "Cuota 2.ª mitad": t["cuota_reciente"].map(
+        f"Cuota {mitad + 1}–{ANIO_FINAL}": t["cuota_reciente"].map(
             lambda v: "-" if pd.isna(v) else f"{v:.1f}%"),
-        "Cambio": t["cambio_relativo_pct"].map(
+        "Cambio relativo": t["cambio_relativo_pct"].map(
             lambda v: "-" if pd.isna(v) else f"{v:+.0f}%"),
         f"Últimos {ANIOS_RECIENTES} años": t["registros_recientes"].map("{:,}".format),
         "Puntaje": t["puntaje"].map(lambda v: "-" if pd.isna(v) else f"{v:.0f}"),
         "Prioridad": t["prioridad"],
-        "Estado de vigilancia": t["estado_vigilancia"],
+        "Cobertura": t["cobertura"],
     })
     if con_accion:
         fmt["Acción recomendada"] = t["accion_recomendada"]
@@ -562,7 +666,7 @@ def grafico_anual(anual):
     if not atipicos.empty:
         plt.scatter(atipicos["year"], atipicos["cantidad_registros"],
                     s=110, color=NARANJA, zorder=5, edgecolor="white",
-                    linewidth=1.5, label="Año atípico (detectado por IA)")
+                    linewidth=1.5, label="Año atípico (cambio porcentual)")
         for _, f in atipicos.iterrows():
             plt.annotate(int(f["year"]), (f["year"], f["cantidad_registros"]),
                          textcoords="offset points", xytext=(0, 9),
@@ -605,7 +709,9 @@ def grafico_cambio_cuota(tabla):
     margen = max(abs(datos["cambio_relativo_pct"]).max() * 0.2, 10)
     plt.xlim(datos["cambio_relativo_pct"].min() - margen,
              datos["cambio_relativo_pct"].max() + margen)
-    plt.title("Cambio en la cuota de registros (1.ª vs 2.ª mitad del período)")
+    mitad = (ANIO_INICIAL + ANIO_FINAL) // 2
+    plt.title(f"Cambio relativo de la cuota ({ANIO_INICIAL}–{mitad} vs "
+              f"{mitad + 1}–{ANIO_FINAL})")
     plt.xlabel("Naranja = pierde peso en los registros · Azul = gana peso")
     _guardar("cambio_cuota_provincias.png")
 
@@ -639,7 +745,7 @@ def grafico_tabla_prioridad(tabla):
     """La tabla final, ordenada y con colores por nivel de prioridad."""
     pres = tabla_presentable(tabla)
     n = len(pres)
-    fig, ax = plt.subplots(figsize=(15, 1.9 + 0.5 * n))
+    fig, ax = plt.subplots(figsize=(18, 1.9 + 0.5 * n))
     ax.axis("off")
     ax.text(0, 1.04, "Prioridad de monitoreo por provincia/comarca",
             transform=ax.transAxes, fontsize=15, fontweight="bold", color="#191919")
@@ -655,8 +761,8 @@ def grafico_tabla_prioridad(tabla):
     t = ax.table(cellText=pres.values, colLabels=pres.columns, cellColours=colores,
                  cellLoc="center", loc="upper center", bbox=[0, 0, 1, 0.93])
     t.auto_set_font_size(False)
-    t.set_fontsize(10)
-    anchos = [0.15, 0.08, 0.09, 0.09, 0.07, 0.10, 0.07, 0.11, 0.24]
+    t.set_fontsize(9)
+    anchos = [0.14, 0.07, 0.11, 0.11, 0.10, 0.09, 0.07, 0.13, 0.18]
     for (r, c), celda in t.get_celld().items():
         celda.set_width(anchos[c])
         celda.set_edgecolor("#dddddd")
@@ -781,7 +887,7 @@ def imprimir_tabla(df, titulo):
 def generar_conclusion(analisis, tabla_ia):
     conc = analisis["concentracion"]
     alta = tabla_ia[tabla_ia["prioridad"] == "ALTA"]
-    sin_datos = tabla_ia[tabla_ia["prioridad"] == "SIN DATOS"]
+    insuficientes = tabla_ia[tabla_ia["prioridad"] == "DATOS INSUFICIENTES"]
 
     lineas = ["CONCLUSIÓN", "=" * 65]
     lineas.append(
@@ -793,14 +899,19 @@ def generar_conclusion(analisis, tabla_ia):
             f"• {conc['sin_provincia_pct']:.0f}% de los registros no trae provincia "
             "y no se pudo ubicar."
         )
-    modeladas = tabla_ia[~tabla_ia["prioridad"].isin(["SIN DATOS", "ZONA CIEGA"])]
+    modeladas = tabla_ia[
+        ~tabla_ia["prioridad"].isin(["DATOS INSUFICIENTES", "ZONA CIEGA"])
+    ]
     ciegas = tabla_ia[tabla_ia["prioridad"] == "ZONA CIEGA"]
     caidas = modeladas[modeladas["cambio_relativo_pct"] < 0].nsmallest(
         3, "cambio_relativo_pct")
     if not caidas.empty:
-        lineas.append("• Mayor pérdida de peso en los registros (1.ª vs 2.ª mitad): "
-                      + "; ".join(f"{f['provincia']} ({f['cambio_relativo_pct']:+.0f}%)"
-                                  for _, f in caidas.iterrows()) + ".")
+        mitad = (ANIO_INICIAL + ANIO_FINAL) // 2
+        lineas.append(
+            f"• Mayor pérdida de peso en los registros ({ANIO_INICIAL}–{mitad} vs "
+            f"{mitad + 1}–{ANIO_FINAL}): "
+            + "; ".join(f"{f['provincia']} ({f['cambio_relativo_pct']:+.0f}%)"
+                        for _, f in caidas.iterrows()) + ".")
     if not ciegas.empty:
         lineas.append("• Zonas ciegas (ningún registro en GBIF): "
                       + ", ".join(ciegas["provincia"]) + ".")
@@ -821,9 +932,9 @@ def generar_conclusion(analisis, tabla_ia):
                           f"(cambio de cuota {f['cambio_relativo_pct']:+.0f}%, "
                           f"{f['registros_recientes']} registros en "
                           f"{ANIOS_RECIENTES} años).")
-    if not sin_datos.empty:
-        lineas.append("• Con muy pocos datos para evaluar: "
-                      + ", ".join(sin_datos["provincia"]) + ".")
+    if not insuficientes.empty:
+        lineas.append("• Con datos insuficientes para evaluar: "
+                      + ", ".join(insuficientes["provincia"]) + ".")
     lineas += [
         "",
         "NOTA: GBIF mide REGISTROS, no poblaciones. Menos registros pueden",
@@ -849,12 +960,18 @@ def mostrar_resumen(df, analisis, tabla_ia, anual):
 
     atipicos = anual[anual["atipico"]]["year"].tolist()
     if atipicos:
-        print("\nAños atípicos detectados por la IA (Isolation Forest): "
+        print("\nAños atípicos detectados por la IA (Isolation Forest, "
+              "cambio porcentual anual): "
               + ", ".join(str(a) for a in atipicos))
 
     imprimir_tabla(tabla_presentable(tabla_ia),
                    "PRIORIDAD DE MONITOREO POR PROVINCIA (IA: regresión + K-Means)")
-    print("\nCuota = % de los registros nacionales de esa mitad del período.")
+    mitad = (ANIO_INICIAL + ANIO_FINAL) // 2
+    print(f"\nCuota = % de los registros nacionales en {ANIO_INICIAL}–{mitad} "
+          f"o {mitad + 1}–{ANIO_FINAL}.")
+    print("Cambio relativo = variación porcentual de la cuota entre esas mitades.")
+    print("Prioridad = señal relativa (ALTA/MEDIA/BAJA); Cobertura = suficiencia "
+          "y recencia de los datos.")
     print("Puntaje = 60% caída de cuota + 25% pocos registros recientes "
           "+ 15% años sin datos.")
 
@@ -862,7 +979,7 @@ def mostrar_resumen(df, analisis, tabla_ia, anual):
     if not urgentes.empty:
         print("\nACCIONES RECOMENDADAS (zonas ciegas y prioridad alta)")
         for _, f in urgentes.iterrows():
-            print(f" - {f['provincia']} [{f['estado_vigilancia']}]: "
+            print(f" - {f['provincia']} [{f['cobertura']}]: "
                   f"{f['accion_recomendada']}")
 
     conclusion = generar_conclusion(analisis, tabla_ia)
